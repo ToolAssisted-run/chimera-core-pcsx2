@@ -19,6 +19,12 @@ name: chimera waterbox core
 # picture, an executable with no disc) reports SKIP and says why, and runs by
 # hand against the developer's own retail bios, as does everything that needs
 # a game's disc (waterbox/run-gate.sh says so on every line).
+#
+# Both gates run twice against Chimera's main, once per host CPU, on a runner
+# of that CPU: x86-64, and aarch64 (miniBox's aarch64 machine, where PCSX2 has
+# only its interpreters, so the OpenPS2BIOS tier runs on them). Both must pass
+# for a release, and both packages are in it, each named by its CPU:
+# pcsx2-<version>-x86_64.chimeraCore and pcsx2-<version>-aarch64.chimeraCore.
 
 on:
   pull_request:
@@ -49,12 +55,22 @@ env:
 jobs:
 
   core-gate:
-    name: core gate (builds, refuses without a bios, runs on OpenPS2BIOS, GPU bridges on software drivers)
+    name: core gate ${{ matrix.arch }} (builds, refuses without a bios, runs on OpenPS2BIOS, GPU bridges on software drivers)
     # Ubuntu 24.04, not ubuntu-latest: on GitHub's 26.04 image GCC builds for
     # x86-64-v3 (AVX2, FMA) by default, so a core built there would not run
-    # on an older processor and would round floating point differently
-    runs-on: ubuntu-24.04
+    # on an older processor and would round floating point differently.
+    # aarch64 on the same release, as Chimera's own aarch64 cores build
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      # one CPU's failure says nothing about the other's
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v6
         with:
@@ -98,7 +114,7 @@ jobs:
           path: |
             chimera-checkout/extern/chimera-common-minibox/build/meson-linux
             chimera-checkout/extern/chimera-common-minibox/build/meson-cpp
-          key: guest-cpp-meson${{ steps.meson.outputs.version }}-${{ runner.os }}-${{ hashFiles('chimera-checkout/extern/chimera-common-minibox/.git') }}-${{ hashFiles('chimera-checkout/extern/chimera-common-minibox/meson.build') }}
+          key: guest-cpp-meson${{ steps.meson.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('chimera-checkout/extern/chimera-common-minibox/.git') }}-${{ hashFiles('chimera-checkout/extern/chimera-common-minibox/meson.build') }}
 
       - name: Build miniBox (host + C++ guest toolchain)
         run: |
@@ -161,7 +177,7 @@ jobs:
       - name: Upload core.wbx
         uses: actions/upload-artifact@v7
         with:
-          name: core-wbx
+          name: core-wbx-${{ matrix.arch }}
           path: |
             build/meson-guest/core.wbx
             waterbox/waterbox.config
@@ -174,12 +190,21 @@ jobs:
     # this repository's own test disc; the one that needs the console's
     # default retail bios says SKIP. This job also BUILDS the package, which is
     # what publishes the artifact and proves the packaging is deterministic.
-    name: frontend gate (Chimera)
+    name: frontend gate ${{ matrix.arch }} (Chimera)
     # Ubuntu 24.04, not ubuntu-latest: on GitHub's 26.04 image GCC builds for
     # x86-64-v3 (AVX2, FMA) by default, so a core built there would not run
-    # on an older processor and would round floating point differently
-    runs-on: ubuntu-24.04
+    # on an older processor and would round floating point differently.
+    # aarch64 on the same release, as Chimera's own aarch64 cores build
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v6
         with:
@@ -228,7 +253,7 @@ jobs:
           path: |
             chimera-checkout/extern/chimera-common-minibox/build/meson-linux
             chimera-checkout/extern/chimera-common-minibox/build/meson-cpp
-          key: guest-cpp-meson${{ steps.meson.outputs.version }}-${{ runner.os }}-${{ hashFiles('chimera-checkout/extern/chimera-common-minibox/.git') }}-${{ hashFiles('chimera-checkout/extern/chimera-common-minibox/meson.build') }}
+          key: guest-cpp-meson${{ steps.meson.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('chimera-checkout/extern/chimera-common-minibox/.git') }}-${{ hashFiles('chimera-checkout/extern/chimera-common-minibox/meson.build') }}
 
       - name: Build miniBox (host + C++ guest toolchain)
         run: |
@@ -270,9 +295,12 @@ jobs:
         run: ./waterbox/tests/run-frontend.sh --chimera-root "$GITHUB_WORKSPACE/chimera-checkout"
 
       - name: Publish the core package
+        # as pcsx2-<sha>-<arch>: the shared publish names it for the release,
+        # pcsx2-<version>-<arch>.chimeraCore, and checks its core.wbx is built
+        # for that CPU
         uses: actions/upload-artifact@v7
         with:
-          name: pcsx2-${{ github.sha }}
+          name: pcsx2-${{ github.sha }}-${{ matrix.arch }}
           path: chimera-checkout/build/Cores/pcsx2.chimeraCore
           if-no-files-found: error
 
@@ -280,7 +308,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: frontend-gate-work
+          name: frontend-gate-work-${{ matrix.arch }}
           path: waterbox/tests/work/
 
   publish:
@@ -292,7 +320,8 @@ jobs:
     #
     # The logic is Chimera's tools/publish-core.sh, called through one reusable
     # workflow, so all fifteen cores publish the same way and there is one place
-    # to change it.
+    # to change it. It publishes a package per CPU, one artifact for each
+    # (pcsx2-<sha>-<arch>, uploaded by the frontend gate's two legs).
     name: publish
     needs: [ core-gate, frontend-gate ]
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -303,3 +332,4 @@ jobs:
       core-id: pcsx2
       artifact: pcsx2-${{ github.sha }}
       package: pcsx2.chimeraCore
+      arches: x86_64 aarch64
