@@ -158,6 +158,28 @@ pad driver - and the count stops growing the moment it has.
 
 ## Log
 
+- **2026-11-28** aarch64 on Chimera's main. chimera#309 merged the aarch64
+  build, with upstream's miniBox, so both gates' aarch64 legs check out
+  `ToolAssisted-run/chimera` at `main` and publishing goes through its
+  `publish-core.yml` with `arches: x86_64 aarch64`. Chimera names the CPUs
+  `x86_64` and `aarch64`, in artifacts and in release assets, so the
+  packages are `pcsx2-<version>-x86_64.chimeraCore` and
+  `pcsx2-<version>-aarch64.chimeraCore` (this branch had said x64 and arm64).
+  The aarch64 runner is `ubuntu-24.04-arm`, the release main's x86-64 jobs
+  use. `runsOn` now lists `windows-aarch64`, `linux-aarch64` and
+  `macos-aarch64` as well: one `waterbox.config` serves both packages, and
+  `publish-core.sh` refuses a package that lists no system of its CPU. That
+  is a new declaration, put to the owner. A contributor has run the aarch64
+  core on Linux (Asahi) and on macOS; Windows on aarch64 has not been tried.
+  `check-portable.sh` still lists two libgcc functions in the guest kit that
+  use x18 (`__divtf3`, `__multf3`, quad-precision arithmetic, measured on
+  this rebase against miniBox `3a483f3`). Windows keeps the TEB in x18 and
+  macOS clears it, so a core that reaches those functions could fail there
+  until miniBox builds libgcc with `-ffixed-x18`. The aarch64 patch is now 0033: main took 0032
+  for the Vulkan palettes. Main's `build-package.sh` runs
+  `wbx-tp-rewrite.py` in place on `core.wbx` to list an x86-64 core's
+  thread-pointer loads; on aarch64, where `meson.build` already rewrote the
+  image, the script leaves it alone.
 - **2026-10-15** Dithering (chimera issue #283): `dithering` sets PCSX2's own
   `dithering_ps2` under the OpenGL and Vulkan renderers - `unscaled` (2,
   PCSX2's default), `scaled` (1), `off` (0), `force32` (3); the software
@@ -169,6 +191,54 @@ pad driver - and the count stops growing the moment it has.
   `force32` beside nearest, fxaa and 2x (one machine, six pictures); with the
   assignment taken out, `off` drew the default's picture. `scaled` differs
   from the default only above 1x and is not in the leg.
+- **2026-10-09** aarch64: the core builds and runs on miniBox's aarch64
+  machine, as chimera-core-srb2 did before it (then on the aarch64 forks of
+  Chimera and miniBox, `P-AS/chimera` branch `aarch64`; since 2026-11-28 on
+  Chimera's main).
+  - *What upstream has.* PCSX2 at this pin builds for arm64: NEON GSVectors,
+    an arm64 scanline JIT and VIF unpacker written against vixl, and no EE,
+    IOP or VU recompiler - its arm64 build interprets (`VMManager.cpp`'s
+    "TODO(Stenzek): Remove me once EE/VU/IOP recs are added").
+  - *What this build takes of it.* The interpreters, and no code generator at
+    all (`CHIMERA_NO_CODE_GENERATORS`, patch 0033). The VIF "interpreter" is
+    not one: `_nVifUnpackLoop` calls unpackers `VifUnpackSSE_Init` GENERATES at
+    startup for every MODE-0 unpack, on x86-64 (where this guest runs them)
+    and on arm64 alike. Upstream's C unpacks beside them already carry a
+    MODE-0 set, with and without the mask, so they take every unpack here.
+    The scanline JIT's function maps go too, or GSDrawScanline instantiates
+    the generators whether it calls them or not. So vixl is not in the guest:
+    it reads the CPU's ID registers, which no OS has to let a guest read.
+  - *cpu_core.* The aarch64 package declares the interpreters alone
+    (`build-package.sh` rewrites its `waterbox.config`), the core's default
+    there is the interpreter, and a project asking for the recompilers is
+    refused rather than run on the other machine (`cinterface.cpp`, gate
+    check `cpu:cores`, with a negative control: the refusal taken out, the
+    check fails).
+  - *Pages.* Upstream assumes 16 KiB pages on arm64 and refuses a host where
+    they are not; its CMake asks Linux. Here the machine's page is miniBox's,
+    4 KiB on every host, so both flavors name it (`OVERRIDE_HOST_PAGE_SIZE`,
+    and a 64-byte cache line, as upstream's Windows on ARM build does). Only
+    fastmem and the recompilers protect pages, and neither is here, so the
+    native reference on a 16 KiB host takes 4 KiB as well.
+  - *Arithmetic and x18.* As in srb2: `-ffp-contract=off -fsigned-char` for
+    both flavors (PCSX2 assumes a signed char; Linux's arm64 ABI has it
+    unsigned, Apple's signed), and `-ffixed-x18` for the guest and its Mesa,
+    held by `waterbox/check-portable.sh` on every guest link. Negative
+    control: run over the native build's objects it fails on lz4 and others.
+  - *The thread pointer.* miniBox's aarch64 machine keeps it in a word of
+    memory, not TPIDR_EL0, which macOS overwrites at every context switch;
+    `core.wbx` is `core-linked.wbx` rewritten by miniBox's
+    `wbx-tp-rewrite.py` (7015 reads in the image CI built from c43dbae), and
+    `check-portable.sh` fails an image that still reaches the register.
+  - *Measured* on Asahi Linux (Apple M1, 16 KiB pages), without a bios: the
+    gate's six content-free checks pass (`keybinds`, `arcade:panel-words`,
+    `nobios:refuses`, `cpu:cores`, `gamedb:loaded`, `gamedb:entry`), so both
+    flavors start, the guest runs in the sandbox and refuses alike; the
+    package builds and passes Chimera's contract tests (12). NOTHING with a
+    bios has run on aarch64: no EE instruction, no VIF unpack, no picture.
+    The C VIF path in particular is new to this core and is unproven until a
+    bios and a disc gate it.
+
 - **2026-10-09** The frames after a load are the pictures they were (chimera
   issue 190; `waterbox/gs-shadow.cpp`, patch 0026). Measured on a GTX 1060,
   Street Fighter EX3's 3D intro at frame 3600: the first frame after a load
