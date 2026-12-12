@@ -1,0 +1,64 @@
+diff --git a/pcsx2/GS/GS.cpp b/pcsx2/GS/GS.cpp
+--- a/pcsx2/GS/GS.cpp
++++ b/pcsx2/GS/GS.cpp
+@@ -215,8 +215,15 @@
+ 		return false;
+ 	}
+ 
+-	if (!g_gs_device->SetGPUTimingEnabled(true))
+-		GSConfig.OsdShowGPU = false;
++	/* chimera: no GPU timing. Upstream turns it on for every device, for the
++	   on-screen display's GPU time: a timestamp query around every command
++	   buffer, read back and added up in the device. That is the card's own
++	   clock, kept in the core's memory, so two runs of the same frames - or a
++	   state stored after a Turbo seek and one stored after the same frames
++	   drawn - held different bytes there (Chimera's turbo states check,
++	   vulkan-hw: three places, 10 bytes). A core has no on-screen display. */
++	g_gs_device->SetGPUTimingEnabled(false);
++	GSConfig.OsdShowGPU = false;
+ 	if (GSConfig.OsdShowGPUStats && !g_gs_device->SetGPUPipelineStatisticsEnabled(true))
+ 		GSConfig.OsdShowGPUStats = false;
+ 
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -423,7 +423,12 @@
+ 	}
+ 
+ 	m_optional_extensions.vk_ext_provoking_vertex = SupportsExtension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, false);
+-	m_optional_extensions.vk_ext_memory_budget = SupportsExtension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, false);
++	// chimera: no memory budget. With it the allocator asks the driver, every
++	// few frames, how much memory the computer has free (about 84 GB on the
++	// machine this was found on) and keeps the answer in the core's memory, so
++	// two runs of the same frames held different bytes there (Chimera's turbo
++	// states check, vulkan-hw), and an allocation could depend on it.
++	m_optional_extensions.vk_ext_memory_budget = false;
+ 	m_optional_extensions.vk_ext_calibrated_timestamps =
+ 		SupportsExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME, false);
+ 	m_optional_extensions.vk_ext_rasterization_order_attachment_access =
+@@ -2722,6 +2727,25 @@
+ 
+ 	// Read device physical memory properties, we need it for allocating buffers
+ 	vkGetPhysicalDeviceProperties(m_physical_device, &m_device_properties);
++	// chimera: the gaps between the fields are zeroed. A driver may fill the
++	// structure from one of its own on the stack (lavapipe does), gaps and
++	// all, and the gaps then hold whatever the host's stack held: bytes that
++	// differed from one run of the same frames to the next in the core's
++	// memory (Chimera's turbo states check, vulkan-hw).
++	{
++		using P = VkPhysicalDeviceProperties;
++		using L = VkPhysicalDeviceLimits;
++		u8* const p = reinterpret_cast<u8*>(&m_device_properties);
++		u8* const l = reinterpret_cast<u8*>(&m_device_properties.limits);
++		const auto gap = [](u8* base, size_t from, size_t to) { if (to > from) std::memset(base + from, 0, to - from); };
++#define CHIMERA_END(T, m) (offsetof(T, m) + sizeof(T::m))
++		gap(p, CHIMERA_END(P, pipelineCacheUUID), offsetof(P, limits));
++		gap(l, CHIMERA_END(L, maxSamplerAllocationCount), offsetof(L, bufferImageGranularity));
++		gap(l, CHIMERA_END(L, viewportSubPixelBits), offsetof(L, minMemoryMapAlignment));
++		gap(l, CHIMERA_END(L, standardSampleLocations), offsetof(L, optimalBufferCopyOffsetAlignment));
++		gap(p, CHIMERA_END(P, sparseProperties), sizeof(P));
++#undef CHIMERA_END
++	}
+ 
+ 	// Stores the GPU name
+ 	m_name = m_device_properties.deviceName;

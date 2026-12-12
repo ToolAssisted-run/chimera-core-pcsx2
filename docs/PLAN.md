@@ -1667,15 +1667,79 @@ Measured after the change, real BIOS 0230a:
   (98 bytes in 73 places against 111 in 73: the bridge's GL names). The
   check itself cannot pass there, for that reason.
 
-Not fixed, and left for a decision: on vulkan-hw (lavapipe) about 171 KB
-in 1,072 places differ beyond that noise, and on "opengl" (the guest's own
-softpipe) about 166 KB in 1,425 places. Both are the memory allocator's
-state and pointers in the heap, from the readback `GetVideoBgra` does on
-those renderers (PCSX2's download texture under Vulkan, Mesa's
-glGetTextureImage under softpipe); no game memory differs. Making those
-match means reading the picture back on every frame, Turbo or not, or a
-readback that allocates nothing.
+On vulkan-hw (lavapipe) about 171 KB in 1,072 places differed beyond
+that noise, and on "opengl" (the guest's own softpipe) about 166 KB in
+1,425 places, from the readback `GetVideoBgra` does on those renderers; no
+game memory differed. Fixed in the next section.
 
 The frontend test script has a new test, "turbo-states": the disc it runs
 (chimera-padtest.iso in CI) on the software renderer with fast boot,
 states at frames 150 and 300 checked.
+
+## A Turbo seek's states on a card (Chimera's turbo states check, 2026-12-12)
+
+The section above left vulkan-hw and "opengl" (the guest's own softpipe)
+unfixed. Measured again on Chimera 99aae0d5, chimera-padtest.iso, real BIOS
+0230a, states at frames 300 and 600, through Mesa (llvmpipe and lavapipe,
+not a real card):
+
+- vulkan-hw: 167,416 bytes in 1,071 places differed (`g_perfmon`, the
+  SIO2 FIFOs, `recBlocks` and the heap).
+- opengl: 159,226 bytes in 1,502 places.
+- opengl-hw: only `s_chimera_gl_context` (8 bytes), the GL context id,
+  which Chimera changes after every load.
+
+What changed:
+
+- The picture is read back at the end of every frame, Turbo or not, when
+  reading it back changes the core's memory: under Vulkan and under the
+  softpipe (`ChimeraGSReadFrame`, gs-device.cpp, called from FrameAdvance).
+  This follows the owner's "always draw" (2026-12-11): the work is done on
+  every frame, and only the copy out (GetVideoBgra) is skipped. Through the
+  GL bridge the readback changes nothing in the core's memory, so it is
+  still done only for the frames shown.
+- The GL context id (`s_chimera_gl_context`) is in no savestate
+  (ECL_INVISIBLE), as in azahar 5504f48 and ppsspp 175dd39. A load still
+  rebuilds the device: after a load the id held is the one from before it,
+  and a fresh process has the load flag.
+- Patch 0034: PCSX2's GS device keeps nothing of the host. With the reads
+  above fixed, three host values were left in the state under Vulkan, each
+  different from one run to the next: the GPU's timestamps (GPU timing,
+  which upstream turns on for its on-screen display; now off), the
+  allocator's memory budget (how much memory the computer has free; the
+  extension is no longer used), and the gaps between the fields of the
+  device properties, which lavapipe fills from its own stack (now zeroed).
+
+After, all four renderers: the same at frames 300 and 600 (vulkan-hw,
+opengl-hw, opengl, software). Broken on purpose (no readback on frames
+whose picture is not asked for, as before), vulkan-hw at frame 300:
+166,415 bytes in 820 places differ (`g_perfmon`, the SIO2 FIFOs,
+`recBlocks`, `s_downloads`, the heap). The published package (nightly
+2026-12-09) fails the frontend test script's turbo-states test (one
+4096-byte page at frames 150 and 300, the picture size above).
+
+After a load the core rebuilds and runs on as before (vulkan-hw and
+opengl-hw, chimera-padtest, the five memory domains at frame 600): a
+rewind to frame 450 in the same process (`--greenzone 32768
+--greenzone-period 300 --rewind-loop 450,1`), and the state of frame 300
+loaded in a fresh process, leave every domain as the straight run does,
+and the fresh process draws frame 600 byte for byte as the straight run.
+
+Time of a Turbo seek: an idle movie of 1,200 frames played without asking
+for a picture (`chimera-run --frames 1200 --gpu`, start-up included, the
+mean of two runs), before (572e328) and after, on a machine shared with
+other jobs:
+
+| renderer  | chimera-padtest   | Street Fighter EX3 |
+|-----------|-------------------|--------------------|
+| vulkan-hw | 13.6 s -> 12.9 s  | 9.9 s -> 9.7 s     |
+| opengl-hw | 10.6 s -> 10.0 s  | 8.8 s -> 8.8 s     |
+| opengl    | 9.8 s -> 10.0 s   | 8.8 s -> 8.7 s     |
+| software  | 10.0 s -> 10.0 s  | not measured       |
+
+No difference beyond the noise between runs. Through lavapipe and the
+softpipe a readback of these frames is cheap; on a real card it was not
+measured.
+
+The two new tests in the core test script, gl:turbo-states and
+vk:turbo-states, run the check on chimera-padtest at frames 150 and 300.

@@ -345,6 +345,7 @@ extern "C" bool chimera_gl_bridge_start(chimera_gl_bridge_fn_t bridge);
 extern "C" void ChimeraAdvanceClock(void);
 extern "C" int ChimeraAudioPull(int16_t* out, int max_frames);
 extern "C" bool ChimeraGSGetFrame(const u8** bits, int* pitch, int* width, int* height);
+extern "C" void ChimeraGSReadFrame();
 extern "C" void ChimeraGSReserveFrame();
 /* What the OpenGL renderer drew, kept across a state load (waterbox/gs-shadow.cpp). */
 extern "C" void ChimeraGSShadowReserve(void);
@@ -2185,12 +2186,19 @@ extern "C" uint64_t chimera_gl_context_id(void);
  * guest is never told - and GSreopen's own "we lost the device" path
  * (recreate the device, keep the renderer, so textures re-upload from GS
  * memory) is the rebuild. Zero means "cannot tell" - no bridge, or the
- * softpipe - so nothing moved. The saved id lives in a static the
- * savestate restores like the rest of guest memory: a state made in one
- * session mismatches the next and rebuilds; loaded into the same session
- * it matches and this is a no-op. Safe here because the GS runs inline
- * (patch 0004), so this is the GL thread and outside any device method. */
-static uint64_t s_chimera_gl_context = 0;
+ * softpipe - so nothing moved. Safe here because the GS runs inline
+ * (patch 0004), so this is the GL thread and outside any device method.
+ *
+ * The saved id is in no savestate (ECL_INVISIBLE; Chimera's owner decided
+ * this for every core that draws on the card, 2026-12-11). Chimera gives the
+ * core a new context, with a new id, after every load, so a state that held
+ * the id was different after each load of the same state, and Chimera's
+ * turbo states check, which compares states stored after two loads, could
+ * not pass on a card. Out of the state, after a load it still holds the id
+ * from before the load, which is never the new one; in a fresh process it
+ * holds the id that process started with, or 0 with s_chimera_gl_state_loaded
+ * set (below): the device is rebuilt either way. */
+ECL_INVISIBLE static uint64_t s_chimera_gl_context = 0;
 
 /* ZERO MEANT TWO THINGS, AND ONE OF THEM WAS A LIE (chimera issue 126).
  *
@@ -2449,6 +2457,14 @@ ECL_EXPORT void FrameAdvance(uint64_t packed)
 #endif
 	VMManager::FrameAdvance(1);
 	VMManager::Execute();
+
+	/* A renderer on a card whose readback changes this core's memory reads
+	 * its picture back on every frame, shown or not: see ChimeraGSReadFrame
+	 * (gs-device.cpp). */
+	{
+		const FPControlRegisterBackup gs_rounding(FPControlRegister::GetDefault()); /* GS work: see StateSaving */
+		ChimeraGSReadFrame();
+	}
 
 	if (g_patchProbe[0] != '\0')
 	{

@@ -1909,12 +1909,46 @@ else
 				report "$palleg" PASS "six frames drawn right after a load are bit for bit the pictures they were; with the core left untold, $(sed -n 's/^settle-probe: the picture is wrong up to drawn frame #\([0-9]*\).*/the first \1 are not/p' "$pal/untold.log")"
 			fi
 		}
+		# --- a Turbo seek's states, on the card (Chimera's turbo states check) ---
+		# A Turbo seek runs frames without asking for their pictures and stores
+		# states on the way; each must be the bytes of a state stored after the
+		# same frames drawn. chimera-run --check-turbo-states plays the movie
+		# drawing every frame and drawing none, from the same load, and compares
+		# the states at the frames given. Under Vulkan the picture is read back
+		# on every frame for this (gs-device.cpp, ChimeraGSReadFrame); before,
+		# about 170 KB of heap differed. The software renderer's is the frontend
+		# test script's turbo-states.
+		turbo_states_on_card() { # <check's name> <renderer> <a folder of its own>
+			tsleg="$1"; tsrenderer="$2"; ts="$3"
+			mkdir -p "$ts"
+			crun_game "$cpkg" "$padelf" "$gz/none.txt" --settings "{\"renderer\":\"$tsrenderer\"}" \
+				--firmware "bios.bin=$bios" --gpu --frames 300 --record "$ts/movie.txt" > "$ts/record.log" 2>&1
+			if [ ! -s "$ts/movie.txt" ] && grep -q "no Vulkan was handed over" "$ts/record.log"; then
+				report "$tsleg" SKIP "this chimera-run handed the core no Vulkan"
+				return
+			fi
+			crun_game "$cpkg" "$padelf" "$ts/movie.txt" --settings "{\"renderer\":\"$tsrenderer\"}" \
+				--firmware "bios.bin=$bios" --gpu --check-turbo-states 150,300 > "$ts/check.log" 2>&1
+			tsrc=$?
+			tssame="$(grep -c ': the same' "$ts/check.log")"
+			if grep -q "^usage: chimera-run" "$ts/check.log"; then
+				report "$tsleg" SKIP "this chimera-run has no --check-turbo-states (a Chimera older than 009340d4)"
+			elif [ "$tsrc" = 0 ] && [ "$tssame" = 2 ]; then
+				report "$tsleg" PASS "states stored at frames 150 and 300 of chimera-padtest are the same bytes drawn or not, as a Turbo seek runs them"
+			else
+				report "$tsleg" FAIL "$tssame of 2 the same (exit $tsrc): $(grep -m3 '^turbo-states  ' "$ts/check.log" | sed 's/^turbo-states *//' | paste -sd ';' - | cut -c1-160) (see $ts/check.log)"
+			fi
+		}
 		if grep -q "^chimera gl: no context" "$gz/rewind.0.log"; then
 			report "gl:picture-after-load" SKIP "this build or this machine gives the bridge no GL context"
 			report "vk:picture-after-load" SKIP "this build or this machine gives the bridge no GL context, and chimera-run hands Vulkan over beside it"
+			report "gl:turbo-states" SKIP "this build or this machine gives the bridge no GL context"
+			report "vk:turbo-states" SKIP "this build or this machine gives the bridge no GL context, and chimera-run hands Vulkan over beside it"
 		else
 			picture_after_load "gl:picture-after-load" opengl-hw "$work/glafterload"
 			picture_after_load "vk:picture-after-load" vulkan-hw "$work/vkafterload"
+			turbo_states_on_card "gl:turbo-states" opengl-hw "$work/glturbo"
+			turbo_states_on_card "vk:turbo-states" vulkan-hw "$work/vkturbo"
 		fi
 	fi
 fi

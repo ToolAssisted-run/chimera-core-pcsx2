@@ -762,6 +762,11 @@ std::unique_ptr<GSDevice> MakeChimeraGSDevice()
  * the same in every state there will ever be. */
 static constexpr int kFrameMaxW = 2560, kFrameMaxH = 2048;
 ECL_INVISIBLE static u8* g_frameBack;
+/* The size of the frame last read back into g_frameBack; 0 when none was.
+ * And whether this frame's is still to be read, when Chimera asks for it
+ * (ChimeraGSReadFrame says which). Invisible with the pixels they describe. */
+ECL_INVISIBLE static int g_frameBackW, g_frameBackH;
+ECL_INVISIBLE static bool g_frameOnDemand;
 
 #ifdef CHIMERA_GUEST_GL
 /* A texture of the Vulkan device, read back: PCSX2's own download texture,
@@ -807,32 +812,46 @@ extern "C" void ChimeraGSReserveFrame()
 		g_frameBack = static_cast<u8*>(alloc_invisible((size_t)kFrameMaxW * kFrameMaxH * 4));
 }
 
-/* The finished frame, for cinterface.cpp: the bytes of whatever the GS last
- * presented, or nothing if it has not presented yet. An OpenGL frame larger
- * than the frontend's buffer (a high-resolution mode at 3x or 4x) is shrunk to
- * fit on the GPU first - PCSX2's own StretchRect into a smaller target, point
- * sampled like everything else here - and that is what is read back.
- */
-extern "C" bool ChimeraGSGetFrame(const u8** bits, int* pitch, int* width, int* height)
-{
-	GSTexture* current = g_gs_device ? g_gs_device->GetCurrent() : nullptr;
-	if (!current)
-		return false;
-
 #ifdef CHIMERA_GUEST_GL
-	/* Under the OpenGL renderer the frame is a GL texture rather than a piece
-	 * of this core's memory, so it is read back into one. glGetTextureImage
-	 * rather than a framebuffer read: what was presented is this texture, and
-	 * whatever is in framebuffer 0 is whatever was left lying there. */
+extern "C" bool chimera_gl_bridged();
+
+static bool ChimeraGSOnACard()
+{
 	const RenderAPI api = g_gs_device->GetRenderAPI();
-	if (api == RenderAPI::OpenGL || api == RenderAPI::Vulkan)
+	return api == RenderAPI::OpenGL || api == RenderAPI::Vulkan;
+}
+
+/* Whether reading this frame back changes the core's own memory. Under
+ * Vulkan it does: PCSX2's download texture, the command buffer it submits and
+ * the mapped copy are all in it. Under the guest's own softpipe ("opengl", or
+ * "opengl-hw" with no GPU offered) it does: Mesa is in it, and allocates for
+ * glGetTextureImage. Through the GL bridge only the pixels cross, into
+ * invisible memory - unless the frame is larger than g_frameBack, when the
+ * smaller target it is shrunk into comes from the device's pool. */
+static bool ChimeraGSReadbackTouchesMemory(GSTexture* current)
+{
+	if (g_gs_device->GetRenderAPI() == RenderAPI::Vulkan || !chimera_gl_bridged())
+		return true;
+	const GSVector2i size = current->GetSize();
+	return size.x > kFrameMaxW || size.y > kFrameMaxH;
+}
+
+/* The finished frame of a renderer that draws on a card, read back into
+ * g_frameBack. An OpenGL frame larger than the frontend's buffer (a
+ * high-resolution mode at 3x or 4x) is shrunk to fit on the GPU first -
+ * PCSX2's own StretchRect into a smaller target, point sampled like
+ * everything else here - and that is what is read back. */
+static void ChimeraGSReadBack(GSTexture* current)
+{
+	g_frameBackW = g_frameBackH = 0;
+	const RenderAPI api = g_gs_device->GetRenderAPI();
 	{
 		/* never taken here: see g_frameBack */
 		if (!g_frameBack)
-			return false;
+			return;
 		GSVector2i size = current->GetSize();
 		if (size.x <= 0 || size.y <= 0)
-			return false;
+			return;
 
 		GSTexture* frame = current;
 		GSTexture* fitted = nullptr;
@@ -842,7 +861,7 @@ extern "C" bool ChimeraGSGetFrame(const u8** bits, int* pitch, int* width, int* 
 			const GSVector2i out(size.x / step, size.y / step);
 			fitted = g_gs_device->CreateRenderTarget(out, GSTexture::Format::Color, false);
 			if (!fitted)
-				return false;
+				return;
 			g_gs_device->StretchRect(current, fitted, GSVector4(0.0f, 0.0f, (float)out.x, (float)out.y),
 				ShaderConvert::COPY, Filter::Nearest);
 			frame = fitted;
@@ -864,19 +883,75 @@ extern "C" bool ChimeraGSGetFrame(const u8** bits, int* pitch, int* width, int* 
 			if (fitted)
 				g_gs_device->Recycle(fitted);
 			if (!rows)
-				return false;
+				return;
 		}
 		else
 		{
+		/* glGetTextureImage rather than a framebuffer read: what was
+		 * presented is this texture, and whatever is in framebuffer 0 is
+		 * whatever was left lying there. */
 		glGetTextureImage(static_cast<GSTextureOGL*>(frame)->GetID(), 0, GL_RGBA, GL_UNSIGNED_BYTE,
 			(GLsizei)((size_t)size.x * size.y * 4), g_frameBack);
 		if (fitted)
 			g_gs_device->Recycle(fitted);
 		}
+		g_frameBackW = size.x;
+		g_frameBackH = size.y;
+	}
+}
+
+/* At the end of every frame, shown or not (cinterface.cpp, FrameAdvance). A
+ * readback that changes the core's memory is done here, on every frame: it
+ * used to be done only when Chimera asked for the picture, so a state stored
+ * after frames run in a Turbo seek, which asks for none, held other bytes
+ * than one stored after the same frames drawn (about 170 KB of heap under
+ * Vulkan and under the softpipe), and Chimera's turbo states check failed.
+ * This follows the owner's choice for the cores that draw on the card
+ * (2026-12-11, "always draw"): the work is done on every frame, and only the
+ * copy out (GetVideoBgra's conversion to BGRA) is skipped. A readback that
+ * changes nothing (the GL bridge's, at a size that fits) is still left to the
+ * frames shown: on a GTX 1060 it is a millisecond a frame, a sixth of a
+ * Turbo seek's time (docs/PLAN.md, 2026-09-11). */
+extern "C" void ChimeraGSReadFrame()
+{
+	g_frameBackW = g_frameBackH = 0;
+	g_frameOnDemand = false;
+	GSTexture* current = g_gs_device ? g_gs_device->GetCurrent() : nullptr;
+	if (!current || !ChimeraGSOnACard())
+		return;
+	if (ChimeraGSReadbackTouchesMemory(current))
+		ChimeraGSReadBack(current);
+	else
+		g_frameOnDemand = true;
+}
+#else
+extern "C" void ChimeraGSReadFrame() {}
+#endif
+
+/* The finished frame, for cinterface.cpp: the bytes of whatever the GS last
+ * presented, or nothing if it has not presented yet. On a card, the frame
+ * ChimeraGSReadFrame read back at the end of the frame, or left to be read
+ * now. */
+extern "C" bool ChimeraGSGetFrame(const u8** bits, int* pitch, int* width, int* height)
+{
+	GSTexture* current = g_gs_device ? g_gs_device->GetCurrent() : nullptr;
+	if (!current)
+		return false;
+
+#ifdef CHIMERA_GUEST_GL
+	if (ChimeraGSOnACard())
+	{
+		if (g_frameOnDemand)
+		{
+			g_frameOnDemand = false;
+			ChimeraGSReadBack(current);
+		}
+		if (!g_frameBack || g_frameBackW <= 0 || g_frameBackH <= 0)
+			return false;
 		*bits = g_frameBack;
-		*pitch = size.x * 4;
-		*width = size.x;
-		*height = size.y;
+		*pitch = g_frameBackW * 4;
+		*width = g_frameBackW;
+		*height = g_frameBackH;
 		return true;
 	}
 #endif
