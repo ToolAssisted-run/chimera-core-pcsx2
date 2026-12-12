@@ -91,6 +91,7 @@ if [ -z "$bios" ] || [ -z "$disc" ]; then
 	report "disc:frontend" SKIP "needs a bios in tests/roms/bios/ (or OpenPS2BIOS built) and a disc"
 	report "settings:clock" SKIP "would prove a machine-shaping setting reaches the guest"
 	report "keybinds" SKIP "would prove the package's bindings become the frontend's"
+	report "turbo-states" SKIP "would prove a Turbo seek's states are those of the frames drawn"
 	echo
 	echo "$ok ok, $failed failed, $skipped skipped"
 	exit 0
@@ -191,6 +192,30 @@ elif [ "$(sed -n 's/^ramsize=//p' "$work/base.meta.txt")" != "33554432" ]; then
 	report "disc:frontend" FAIL "EE RAM is $(sed -n 's/^ramsize=//p' "$work/base.meta.txt") bytes, want 33554432"
 else
 	report "disc:frontend" PASS "$frames frames of $(basename "$disc"), EE RAM identical to the native reference"
+fi
+
+# --- a Turbo seek's states are the states of frames drawn ---------------------
+# Chimera's Turbo seek runs frames without asking for their pictures and
+# stores states on the way: each must be the same bytes as a state stored
+# after the same frames with their pictures (chimera-run --check-turbo-states).
+# On the software renderer, the default, with fast boot as above.
+tp="$work/turbo"
+rm -rf "$tp"; mkdir -p "$tp"
+cp "$disc" "$tp/"
+tdisc="$tp/$(basename "$disc")"
+tfw=(--firmware "bios.bin=$bios")
+tset="{\"renderer\": \"software\", \"fast_boot\": true, \"bios\": \"$bios_choice\"}"
+"$crun" --new-project "$tp/idle.chimeraProject" "$package" "$tdisc" --settings "$tset" "${tfw[@]}" > "$tp/log" 2>&1
+"$crun" --project "$tp/idle.chimeraProject" "$package" --frames 300 --record "$tp/movie.txt" "${tfw[@]}" >> "$tp/log" 2>&1
+"$crun" --new-project "$tp/disc.chimeraProject" "$package" "$tdisc" "$tp/movie.txt" --settings "$tset" "${tfw[@]}" >> "$tp/log" 2>&1
+"$crun" --project "$tp/disc.chimeraProject" "$package" --check-turbo-states 150,300 "${tfw[@]}" > "$tp/check" 2>&1
+turbo_rc=$?; turbo_same="$(grep -c ': the same' "$tp/check")"
+if [ "$turbo_rc" = 0 ] && [ "$turbo_same" = 2 ]; then
+	report "turbo-states" PASS "states stored at frames 150 and 300 of $(basename "$disc") are the same bytes drawn or not, as a Turbo seek runs them"
+else
+	turbo_where="$(sed -n 's/^turbo-states   [^:]*: //p' "$tp/check" | sort -u | head -3 | paste -sd, -)"
+	[ -n "$turbo_where" ] || turbo_where="$(tail -1 "$tp/check" | cut -c1-120)"
+	report "turbo-states" FAIL "$turbo_same of 2 the same; differs: $turbo_where (see $tp/check)"
 fi
 
 # --- a machine-shaping setting must reach the guest through the frontend -----

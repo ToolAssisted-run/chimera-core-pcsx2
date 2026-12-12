@@ -135,8 +135,13 @@ static bool CpuCoreIsRecompiler(void)
 	return strcmp(cpuCore, "recompiler") == 0;
 }
 ECL_INVISIBLE static uint32_t g_video[MAX_WIDTH * MAX_HEIGHT];
-static int g_videoWidth = 640;
-static int g_videoHeight = 448;
+/* The picture's size goes with the picture, out of every savestate: only
+ * GetVideoBgra writes it, and Chimera asks for the picture on the frames it
+ * draws alone. Kept in the state, a write here marked its page written, so a
+ * state stored after frames run undrawn (a Turbo seek) was not the bytes of
+ * one stored after the same frames drawn (chimera-run --check-turbo-states). */
+ECL_INVISIBLE static int g_videoWidth = 640;
+ECL_INVISIBLE static int g_videoHeight = 448;
 static int16_t g_soundOut[MAX_SAMPLES * 2];
 static int g_nsamples;
 static int g_inputRead;

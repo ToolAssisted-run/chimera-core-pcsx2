@@ -1638,3 +1638,44 @@ Test: `vk:readback`. Negative control, 2026-11-12: run as the check runs it,
 the published core has 214 commands refused (210 on OpenPS2BIOS), so the
 check fails; the fixed core has none. The gate: 49 passed, 0 failed, 7
 skipped (each for a disc or a build this computer was not given).
+
+## The picture size is in no savestate (Chimera's turbo states check, 2026-12-12)
+
+Chimera's Turbo seek runs frames without asking for their pictures and
+stores savestates on the way. Each must be the same bytes as a state stored
+after the same frames with their pictures, and Chimera's runner now checks
+that (`chimera-run --check-turbo-states`: a run of the movie with pictures
+and one without, from the same loaded state, compared byte for byte). This
+core draws every frame (`drawEveryFrame`), so a Turbo frame differs only in
+that `GetVideoBgra` is not called.
+
+On the published package (nightly 2026-12-09) the check found one
+difference on the software renderer: a whole 4096-byte page holding
+`g_videoWidth` and `g_videoHeight`, which `GetVideoBgra` writes. The values
+were the same; writing them marked the page written, so the state stored
+after frames with pictures held one page more (215,046,683 bytes against
+215,042,587 at frame 300 of chimera-padtest.iso). Game memory (the five
+memory domains) did not differ. The two sizes now live in invisible memory
+with the picture, in no savestate.
+
+Measured after the change, real BIOS 0230a:
+- software, chimera-padtest.iso, frames 300 and 600: the same.
+- software, Street Fighter EX3, frames 1000 and 2000: the same (4 runs of
+  2000 frames in 256 s).
+- opengl-hw through the GPU bridge (llvmpipe, not a real card): nothing
+  differs beyond what two runs with pictures, each from a load, differ in
+  (98 bytes in 73 places against 111 in 73: the bridge's GL names). The
+  check itself cannot pass there, for that reason.
+
+Not fixed, and left for a decision: on vulkan-hw (lavapipe) about 171 KB
+in 1,072 places differ beyond that noise, and on "opengl" (the guest's own
+softpipe) about 166 KB in 1,425 places. Both are the memory allocator's
+state and pointers in the heap, from the readback `GetVideoBgra` does on
+those renderers (PCSX2's download texture under Vulkan, Mesa's
+glGetTextureImage under softpipe); no game memory differs. Making those
+match means reading the picture back on every frame, Turbo or not, or a
+readback that allocates nothing.
+
+The frontend test script has a new test, "turbo-states": the disc it runs
+(chimera-padtest.iso in CI) on the software renderer with fast boot,
+states at frames 150 and 300 checked.
