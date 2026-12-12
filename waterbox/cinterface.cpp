@@ -2250,20 +2250,57 @@ static uint64_t ChimeraLiveContext()
 	return chimera_gl_context_id();
 }
 
+/* THE ID STAYS IN HERE (2026-12-12). The context id is the host's: it is
+ * different in every process and after every load, which is why the copy
+ * above is in no savestate. But a copy left in a register is not covered by
+ * that. Read in FrameAdvance itself (where ChimeraCheckGLContext used to be
+ * inlined), the id stayed in a callee-saved register (x20 on aarch64) through
+ * VMManager::Execute, and the interpreter's fastjmp_set, which saves those
+ * registers, wrote it into intJmpBuf, which is in every state: on aarch64
+ * Chimera's turbo states check found those 8 bytes different (this
+ * repository's CI, 2026-12-12). x86-64 passed only because the next
+ * statement happened to reuse the register.
+ *
+ * So the id is read, compared and kept only in these two small functions,
+ * which are never inlined. Nothing in them is called after the id is read,
+ * so it lives only in registers a call does not keep, and it is gone when
+ * they return. Their callers learn only what to do. */
+
+/* For the check at the top of a frame: 0 when the calls land on the context
+ * the objects came from, or there is no telling; otherwise the live id is
+ * kept, and the answer is 1 when the objects came from another context and 2
+ * when they came from none. */
+__attribute__((noinline)) static int ChimeraTakeLiveContext()
+{
+	const uint64_t live = ChimeraLiveContext();
+	if (live == 0 || live == s_chimera_gl_context)
+		return 0;
+	const int answer = s_chimera_gl_context != 0 ? 1 : 2;
+	s_chimera_gl_context = live;
+	return answer;
+}
+
+/* For a state being taken: whether the objects are the live context's */
+__attribute__((noinline)) static bool ChimeraObjectsAreLive()
+{
+	const uint64_t live = ChimeraLiveContext();
+	return live != 0 && live == s_chimera_gl_context;
+}
+
 static void ChimeraCheckGLContext()
 {
 	if (!ChimeraOnACard())
 		return;
 	const bool afterLoad = s_chimera_gl_state_loaded;
 	s_chimera_gl_state_loaded = false;
-	const uint64_t live = ChimeraLiveContext();
-	if (live == 0 || live == s_chimera_gl_context)
+	/* the live id is kept from here on (ChimeraTakeLiveContext) */
+	const int moved = ChimeraTakeLiveContext();
+	if (moved == 0)
 		return;
-	if (s_chimera_gl_context != 0 || afterLoad)
+	if (moved == 1 || afterLoad)
 	{
 		const bool vulkan = ChimeraOnVulkan();
-		Console.WriteLn("chimera: the renderer's objects came from context %llu, now %llu; rebuilding",
-			(unsigned long long)s_chimera_gl_context, (unsigned long long)live);
+		Console.WriteLn("chimera: the renderer's objects came from another context; rebuilding");
 #ifdef CHIMERA_GUEST_VK
 		/* until the old device has been let go of (ChimeraOldDeviceGone, which
 		 * closing the GS device calls when it has), nothing of Vulkan crosses */
@@ -2283,7 +2320,6 @@ static void ChimeraCheckGLContext()
 		if (!vulkan)
 			while (glGetError() != GL_NO_ERROR) {}
 	}
-	s_chimera_gl_context = live;
 }
 #endif
 
@@ -2328,8 +2364,7 @@ ECL_EXPORT void StateSaving(void)
 #ifdef CHIMERA_GUEST_GL
 	if (!g_loaded || !ChimeraOnACard())
 		return;
-	const uint64_t live = ChimeraLiveContext();
-	if (live == 0 || live != s_chimera_gl_context)
+	if (!ChimeraObjectsAreLive())
 		return;
 	{
 		/* GS WORK DONE FROM HERE HAS THE GS'S ROUNDING TOO. The GS's own

@@ -1743,3 +1743,55 @@ measured.
 
 The two new tests in the core test script, gl:turbo-states and
 vk:turbo-states, run the check on chimera-padtest at frames 150 and 300.
+
+## The context id stays out of the registers a state can catch (2026-12-12)
+
+On aarch64 the two turbo states tests above failed in CI (run 48981254674)
+while x86-64 passed: 8 bytes at `intJmpBuf + 0x18`, under GL and under
+Vulkan. The cause, read from that run's own aarch64 `core.wbx`:
+
+- `intJmpBuf` is the buffer of PCSX2's `fastjmp_set`, which the interpreter
+  (`intExecute`) calls first thing on every frame. On aarch64 it saves sp,
+  x30 and then x19-x28, so `+ 0x18` is x20.
+- `intExecute` saves before it touches x20, and `VMManager::Execute` jumps
+  to it without touching x20, so the value is what FrameAdvance held there.
+- FrameAdvance had `ChimeraCheckGLContext` inlined, and kept the host's
+  context id (`chimera_gl_context_id` or `chimera_vk_context_id`) in x20.
+  The id differs in every process and after every load; that is why the
+  copy kept of it (`s_chimera_gl_context`) is in no state. The copy left in
+  x20 reached `intJmpBuf`, which is.
+- x86-64 had the id in rbx, and passed only because the next statement (the
+  rounding mode saved around the GS's work) happened to reuse rbx.
+
+The fix: the id is read, compared and kept only in two small functions that
+are never inlined, `ChimeraTakeLiveContext` (the check at the top of a
+frame) and `ChimeraObjectsAreLive` (`StateSaving`, which also read the id
+before calling into the renderer). They call nothing after reading it, so
+it lives only in registers a call does not keep, and their callers get only
+an answer: 0, 1 or 2, or true or false. The log line of a rebuild no longer
+prints the two ids. The id is now kept before the rebuild rather than after
+it; nothing in the rebuild reads it.
+
+Checked in the machine code:
+
+- x86-64 (this build): FrameAdvance calls `ChimeraTakeLiveContext` and
+  reads only eax; neither function saves a callee-saved register; the id is
+  in rax, rcx and rdx only.
+- aarch64: built here with a cross gcc 13.3 (the guest's version), with
+  glibc's headers in place of the guest's musl, so only as evidence. The
+  file as it was gives the code of the CI package (`bl chimera_gl_context_id;
+  mov x20, x0`, then `VMManager::Execute`). With the fix FrameAdvance reads
+  only w0 back, and the two functions keep the id in x0-x2 and save only
+  x29 and x30. The CI build is the proof.
+
+Left as it is: after the call the id can still be in a scratch register,
+and a later call into a function with a variable number of arguments may
+copy such a register into stack below FrameAdvance's. Nothing that a state
+was seen to differ in comes from there.
+
+Measured on jaffanator01 with Chimera 2ce87860, through Mesa (llvmpipe and
+lavapipe): the core test script passes on OpenPS2BIOS (44 ok, 0 failed, 16
+skipped) and on the retail BIOS 0230a (49 ok, 0 failed, 10 skipped), the
+turbo states, rebuild and after-load tests among them; the frontend test
+script passes (4 ok, 0 failed, 1 skipped). On x86-64 the tests passed before
+the fix too, so they cannot show it; the aarch64 CI job is what failed.
