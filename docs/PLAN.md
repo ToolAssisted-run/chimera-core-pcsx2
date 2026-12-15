@@ -1795,3 +1795,55 @@ skipped) and on the retail BIOS 0230a (49 ok, 0 failed, 10 skipped), the
 turbo states, rebuild and after-load tests among them; the frontend test
 script passes (4 ok, 0 failed, 1 skipped). On x86-64 the tests passed before
 the fix too, so they cannot show it; the aarch64 CI job is what failed.
+
+## OpenGL shader and vertex array names stay bounded after savestate loads (2026-12-15)
+
+When Chimera's OpenGL GPU bridge gives PCSX2 a fresh context after a
+savestate load, every OpenGL name held in restored guest memory is kept as
+an empty stand-in until the renderer tears down and deletes what it holds.
+Previously, two object types stayed alive across loads
+(`patches/0035-chimera-the-renderer-deletes-every-name-it-holds.patch`):
+
+1. Attached shaders inside `GLProgram`:
+   `GLProgram::Link()` called `glDeleteShader` on `m_vertex_shader_id` and
+   `m_fragment_shader_id` and zeroed both fields (and
+   `GLProgram::CompileCompute()` never stored its shader id). Because the
+   shaders stayed attached to `m_program_id`, their OpenGL names remained in
+   use for the lifetime of the program, so after a savestate load Chimera's
+   GPU bridge recreated stand-ins for those names in the new context, yet
+   `GLProgram::Destroy()` no longer held them to delete. Patch 0035 keeps
+   `m_vertex_shader_id` (including in `CompileCompute`) and
+   `m_fragment_shader_id` across `Link()` so `GLProgram::Destroy()` deletes
+   both attached shaders cleanly on teardown.
+2. `GSDeviceOGL::m_expand_vao`: `GSDeviceOGL::DestroyResources` had an
+   upstream bug calling `glDeleteVertexArrays(1, &m_expand_ibo)` (passing
+   the index buffer's name to `glDeleteVertexArrays`), leaking
+   `m_expand_vao` (+1 vertex array name per load) and deleting whichever
+   vertex array shared `m_expand_ibo`'s number. It now deletes
+   `m_expand_vao` and zeroes it.
+
+Measured on Linux x86-64 with an NVIDIA GeForce GTX 1060 6GB (driver
+580.196.07), running 100 chained savestate loads of 30 frames each from a
+measuring build whose OpenGL bridge frees deleted shader names:
+
+- Game 1 (from frame 1500, retail PS2 BIOS): published build grew
+  `program` names from 340 to 21485 and `vertexarray` from 3 to 8
+  (`reserveNames` mean 6.832 ms, max 13.680 ms); with patch 0035,
+  loads 2..10 held flat at `program=340/307` and `vertexarray=3/3`, and
+  natural gameplay progression to load 100 stayed at `program=463/463`,
+  `vertexarray=3/3` (`texture=280/276`, `buffer=8/8`, `framebuffer=3/3`,
+  `sampler=257/257`; `reserveNames` mean 0.293 ms, max 0.351 ms).
+- Game 2 (from frame 1200, retail PS2 BIOS): published build grew from
+  `vertexarray=3/3`, `program=295/295` at load 1 to `vertexarray=7/7`,
+  `program=1061/1061` by load 5 (`reserveNames` mean 0.450 ms, max
+  0.720 ms); with patch 0035, all 100 loads held completely flat at
+  `texture=7/7`, `buffer=8/8`, `framebuffer=3/3`, `sampler=257/257`,
+  `vertexarray=3/3`, `program=295/289` (`reserveNames` mean 0.231 ms,
+  max 0.308 ms).
+- Pictures on Game 1 at `F+1`, `F+2`, `F+5`, `F+30`, `F+59`, straight,
+  after load, and after 20 rewinds all matched bit-for-bit against the
+  published build and straight execution.
+- `test-packages`: 28/28 passed (`0 failed`).
+- `waterbox/run-gate.sh` with retail BIOS 0230a: 49 ok, 0 failed, 10 skipped
+  (including `gl:rebuild-at-zero`, `gl:readback-after-zero`,
+  `gl:picture-after-load`, and `gl:turbo-states`).

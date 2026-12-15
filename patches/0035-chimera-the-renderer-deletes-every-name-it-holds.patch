@@ -1,0 +1,55 @@
+diff --git a/pcsx2/GS/Renderers/OpenGL/GLProgram.cpp b/pcsx2/GS/Renderers/OpenGL/GLProgram.cpp
+--- a/pcsx2/GS/Renderers/OpenGL/GLProgram.cpp
++++ b/pcsx2/GS/Renderers/OpenGL/GLProgram.cpp
+@@ -121,6 +121,8 @@ bool GLProgram::CompileCompute(const std::string_view glsl)
+ 	if (id == 0)
+ 		return false;
+ 
++	// chimera: kept, so that Destroy deletes it with the program (see Link)
++	m_vertex_shader_id = id;
+ 	m_program_id = glCreateProgram();
+ 	glAttachShader(m_program_id, id);
+ 	return true;
+@@ -216,12 +218,15 @@ bool GLProgram::Link()
+ {
+ 	glLinkProgram(m_program_id);
+ 
+-	if (m_vertex_shader_id != 0)
+-		glDeleteShader(m_vertex_shader_id);
+-	m_vertex_shader_id = 0;
+-	if (m_fragment_shader_id != 0)
+-		glDeleteShader(m_fragment_shader_id);
+-	m_fragment_shader_id = 0;
++	// chimera: the shaders stay attached, and their names taken, for as long
++	// as the program lives, so the program keeps them and Destroy deletes
++	// them with it, rather than marking them for deletion here and
++	// forgetting them. After a savestate load Chimera's GPU bridge gives the
++	// core a new context in which every name the restored memory could hold
++	// is taken again by an empty stand-in. The renderer deletes the names it
++	// holds before it makes its objects again, which frees those numbers;
++	// a shader's name it had forgotten stayed taken for good, and every
++	// load then took two new numbers for each program made again.
+ 
+ 	GLint status = GL_FALSE;
+ 	glGetProgramiv(m_program_id, GL_LINK_STATUS, &status);
+diff --git a/pcsx2/GS/Renderers/OpenGL/GSDeviceOGL.cpp b/pcsx2/GS/Renderers/OpenGL/GSDeviceOGL.cpp
+--- a/pcsx2/GS/Renderers/OpenGL/GSDeviceOGL.cpp
++++ b/pcsx2/GS/Renderers/OpenGL/GSDeviceOGL.cpp
+@@ -997,8 +997,15 @@ void GSDeviceOGL::DestroyResources()
+ 	m_vertex_push_constants_stream_buffer.reset();
+ 
+ 	glBindVertexArray(0);
+-	if (m_expand_ibo != 0)
+-		glDeleteVertexArrays(1, &m_expand_ibo);
++	// chimera: the vertex array, not the index buffer's name as a vertex
++	// array. The array was never deleted, so it was made again under a new
++	// name each time the device was, and the call deleted whichever vertex
++	// array had the buffer's number.
++	if (m_expand_vao != 0)
++	{
++		glDeleteVertexArrays(1, &m_expand_vao);
++		m_expand_vao = 0;
++	}
+ 	if (m_vao != 0)
+ 		glDeleteVertexArrays(1, &m_vao);
+ 	if (m_dummy_vao != 0)
