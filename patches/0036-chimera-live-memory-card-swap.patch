@@ -1,0 +1,131 @@
+diff --git a/pcsx2/SIO/Memcard/MemoryCardFile.cpp b/pcsx2/SIO/Memcard/MemoryCardFile.cpp
+index 4e997e7..c47565f 100644
+--- a/pcsx2/SIO/Memcard/MemoryCardFile.cpp
++++ b/pcsx2/SIO/Memcard/MemoryCardFile.cpp
+@@ -162,9 +162,12 @@ protected:
+ #ifdef CHIMERA_MEMCARD_IN_MEMORY
+ 	// chimera: the card itself. See the note above Open().
+ 	std::vector<u8> m_image[8];
++	u32 m_activity[8] = {};
+ 
+ public:
+ 	const std::vector<u8>& GetImage(uint slot) const { return m_image[slot]; }
++	u32 GetActivity(uint slot) const { return slot < 8 ? m_activity[slot] : 0; }
++	void SetChimeraSlot(uint slot, const u8* data, size_t size, const char* filename);
+ 
+ protected:
+ #endif
+@@ -479,6 +482,9 @@ s32 FileMemoryCard::Read(uint slot, u8* dest, u32 adr, int size)
+ 	}
+ 	if (!Seek(mcfp, adr))
+ 		return 0;
++#ifdef CHIMERA_MEMCARD_IN_MEMORY
++	m_activity[slot]++;
++#endif
+ 	return std::fread(dest, size, 1, mcfp) == 1;
+ }
+ 
+@@ -533,6 +539,9 @@ s32 FileMemoryCard::Save(uint slot, const u8* src, u32 adr, int size)
+ 	if (!Seek(mcfp, adr))
+ 		return 0;
+ 
++#ifdef CHIMERA_MEMCARD_IN_MEMORY
++	m_activity[slot]++;
++#endif
+ 	if (std::fwrite(m_currentdata.data(), size, 1, mcfp) == 1)
+ 	{
+ 		static auto last = std::chrono::time_point<std::chrono::system_clock>();
+@@ -564,6 +573,9 @@ s32 FileMemoryCard::EraseBlock(uint slot, u32 adr)
+ 	if (!Seek(mcfp, adr))
+ 		return 0;
+ 
++#ifdef CHIMERA_MEMCARD_IN_MEMORY
++	m_activity[slot]++;
++#endif
+ 	u8 buf[MC2_ERASE_SIZE];
+ 	std::memset(buf, 0xff, sizeof(buf));
+ 	return std::fwrite(buf, sizeof(buf), 1, mcfp) == 1;
+@@ -618,6 +630,44 @@ namespace Mcd
+ }; // namespace Mcd
+ 
+ #ifdef CHIMERA_MEMCARD_IN_MEMORY
++void FileMemoryCard::SetChimeraSlot(uint slot, const u8* data, size_t size, const char* filename)
++{
++	if (slot >= 8)
++		return;
++
++	if (m_file[slot])
++	{
++		std::fclose(m_file[slot]);
++		m_file[slot] = nullptr;
++	}
++	m_image[slot].clear();
++	m_filenames[slot].clear();
++	m_fileSize[slot] = -1;
++	m_ispsx[slot] = false;
++	m_chksum[slot] = 0;
++
++	if (!data || size == 0)
++		return;
++
++	m_image[slot].assign(data, data + size);
++	m_file[slot] = fmemopen(m_image[slot].data(), m_image[slot].size(), "r+b");
++	if (!m_file[slot])
++	{
++		m_image[slot].clear();
++		return;
++	}
++	setvbuf(m_file[slot], nullptr, _IONBF, 0);
++	m_fileSize[slot] = static_cast<s64>(m_image[slot].size());
++	m_filenames[slot] = filename ? filename : "";
++	m_ispsx[slot] = m_fileSize[slot] == 0x20000;
++	m_chkaddr = 0x210;
++	if (!m_ispsx[slot] && FileSystem::FSeek64(m_file[slot], m_chkaddr, SEEK_SET) == 0)
++	{
++		if (std::fread(&m_chksum[slot], sizeof(m_chksum[slot]), 1, m_file[slot]) != 1)
++			m_chksum[slot] = 0;
++	}
++}
++
+ // chimera: what the save-data channel hands the frontend. A slot with no card
+ // in it reports nothing, which is what the frontend should then persist: not
+ // an empty file, but no file.
+@@ -627,6 +677,22 @@ const u8* FileMcd_GetImage(uint slot, size_t* size)
+ 	*size = image.size();
+ 	return image.empty() ? nullptr : image.data();
+ }
++
++void FileMcd_ChimeraSetSlot(uint slot, const u8* data, size_t size, const char* filename)
++{
++	Mcd::impl.SetChimeraSlot(slot, data, size, filename);
++	if (slot < 2)
++	{
++		mcds[slot][0].term = Terminator::NOT_READY;
++		mcds[slot][0].FLAG = 0x08;
++		mcds[slot][0].autoEjectTicks = 0;
++	}
++}
++
++u32 FileMcd_GetActivity(uint slot)
++{
++	return Mcd::impl.GetActivity(slot);
++}
+ #endif
+ 
+ uint FileMcd_ConvertToSlot(uint port, uint slot)
+diff --git a/pcsx2/SIO/Memcard/MemoryCardFile.h b/pcsx2/SIO/Memcard/MemoryCardFile.h
+index cf30e27..002932f 100644
+--- a/pcsx2/SIO/Memcard/MemoryCardFile.h
++++ b/pcsx2/SIO/Memcard/MemoryCardFile.h
+@@ -40,6 +40,11 @@ extern std::string FileMcd_GetDefaultName(uint slot);
+ /// chimera: a slot's card as bytes, for the save-data channel. Null when the
+ /// slot is empty.
+ const u8* FileMcd_GetImage(uint slot, size_t* size);
++/// chimera: hot-unplug (data == nullptr) or insert a card image into a slot
++/// without touching host storage, marking the card newly inserted on SIO2.
++void FileMcd_ChimeraSetSlot(uint slot, const u8* data, size_t size, const char* filename);
++/// chimera: per-slot read/write/erase counter for drive activity lights.
++u32 FileMcd_GetActivity(uint slot);
+ #endif
+ 
+ uint FileMcd_ConvertToSlot(uint port, uint slot);

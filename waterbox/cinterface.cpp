@@ -60,6 +60,7 @@
 #include "Memory.h"
 #include "Patch.h"
 #include "SIO/Memcard/MemoryCardFile.h"
+#include "SIO/Sio.h"
 #include "SIO/Pad/Pad.h"
 #include "SIO/Pad/PadDualshock2.h"
 #include "SIO/Pad/PadGuitar.h"
@@ -209,7 +210,12 @@ static uint8_t g_buttons[BTN_COUNT];
  * other cores with discs have (DuckStation's machine-console.inc is the
  * model). Which disc is in, which one the selector is on and whether the tray
  * is open are the machine's, kept here, so a state carries them. */
-enum { CONSOLE_PREV_DISC, CONSOLE_NEXT_DISC, CONSOLE_DISC_SWAP, CONSOLE_COUNT };
+enum {
+	CONSOLE_PREV_DISC, CONSOLE_NEXT_DISC, CONSOLE_DISC_SWAP,
+	CONSOLE_PREV_MC1, CONSOLE_NEXT_MC1, CONSOLE_MC1_SWAP,
+	CONSOLE_PREV_MC2, CONSOLE_NEXT_MC2, CONSOLE_MC2_SWAP,
+	CONSOLE_COUNT
+};
 static constexpr int MAX_DISCS = 8;
 static char g_discs[MAX_DISCS][256];
 static int g_discCount;
@@ -217,6 +223,32 @@ static int g_discWasInserted;
 static int g_discSelected;
 static bool g_trayOpen;
 static uint8_t g_console[CONSOLE_COUNT], g_consoleWas[CONSOLE_COUNT];
+
+/* ---- live memory card swap (chimera#886) -----------------------------------
+ *
+ * Up to MAX_MEMCARDS memory card images live in guest memory so every
+ * mutation is captured in savestates and exported through Save Data. Holding
+ * Memory Card 1/2 Swap unplugs that slot immediately (even on frame 0, before
+ * the console boots); releasing inserts the currently selected card in the
+ * pool (never auto-advancing on release, and refusing to alias a card that is
+ * already plugged into the other slot). */
+static constexpr int MAX_MEMCARDS = 8;
+static constexpr size_t PS2_BLANK_CARD_SIZE = 1024u * 528u * 2u * 8u;
+struct MemcardPoolEntry
+{
+	char name[512];
+	std::vector<u8> data;
+};
+static MemcardPoolEntry g_cardPool[MAX_MEMCARDS];
+static int g_cardPoolCount;
+static bool g_cardEnabled[2];
+static int g_cardInitSlotIdx[2] = { -1, -1 };
+static int g_cardSelected[2];
+static int g_cardInserted[2] = { -1, -1 };
+static bool g_cardEjected[2];
+static u32 g_cardActivityPrev[2];
+static int g_cardActivityNow[2];
+static uint8_t g_mcWas[6];
 
 /* the analog wire: two sticks for every slot, and for the two physical ports
  * the four the instruments read */
@@ -1395,6 +1427,8 @@ static const char* MountArcadeMedia(VMBootParameters& boot, bool verbose)
 void ChimeraGameDBProbe(const std::string_view serial);
 /* the patch probe's question (ChimeraPatchProbe, further down) */
 static char g_patchProbe[64];
+ECL_INVISIBLE static bool g_memcardProbe = false;
+static int g_memcardProbeFrame = 0;
 
 /* ---------------------------------------------------------------------------
  * the chimera guest ABI is a C ABI: the adapter looks these up by name
@@ -1426,17 +1460,39 @@ static void DecideFieldRate(bool verbose);
 static bool PlanSaveData(char* err, size_t errsz)
 {
 	g_cardFile[0][0] = g_cardFile[1][0] = '\0';
+	g_cardPoolCount = 0;
+	g_cardInitSlotIdx[0] = g_cardInitSlotIdx[1] = -1;
+	g_cardInserted[0] = g_cardInserted[1] = -1;
+	g_cardSelected[0] = g_cardSelected[1] = 0;
+	g_cardEjected[0] = g_cardEjected[1] = false;
+	g_cardActivityPrev[0] = g_cardActivityPrev[1] = 0;
+	g_cardActivityNow[0] = g_cardActivityNow[1] = 0;
+	memset(g_mcWas, 0, sizeof(g_mcWas));
+	for (int i = 0; i < MAX_MEMCARDS; i++)
+	{
+		g_cardPool[i].name[0] = '\0';
+		g_cardPool[i].data.clear();
+	}
+
+	g_cardEnabled[0] = wbx_setting_bool("memcard1", 1) != 0;
+	g_cardEnabled[1] = wbx_setting_bool("memcard2", 0) != 0;
+#ifdef CHIMERA_ARCADE
+	const bool isArcade = ArcadeBoardFromSettings() != CHIMERA_ARCADE_NONE;
+	const bool dongle = isArcade && wbx_slot_count("dongle") > 0;
+#else
+	const bool isArcade = false;
+	const bool dongle = false;
+#endif
+
 	static const char* const kOtherSaves[] = { "bios.nvm",
 #ifdef CHIMERA_ARCADE
-		/* ...and the NAMCO board's settings memory, on the machines that
-		 * have one. A PlayStation 2 project carrying one is a project with a
-		 * file nothing will read, which is what this check is for. */
 		"sram.bin",
 #endif
 	};
 	char entry[512];
-	char others[8][512];
+	char others[MAX_MEMCARDS + 1][512];
 	int nothers = 0;
+	char namedSlot[2][512] = {};
 	const int32_t saves = wbx_slot_count("savedata");
 	for (int32_t i = 0; i < saves; i++)
 	{
@@ -1455,52 +1511,120 @@ static bool PlanSaveData(char* err, size_t errsz)
 		{
 			if (!EndsWithNoCase(entry, ".ps2"))
 			{
-				snprintf(err, errsz,
-					"error.save_name" TEXT_ARG "%s", entry);
+				snprintf(err, errsz, "error.save_name" TEXT_ARG "%s", entry);
 				return false;
 			}
-			if (nothers < 8)
+			if (nothers <= MAX_MEMCARDS)
 				snprintf(others[nothers++], sizeof(others[0]), "%s", entry);
 			continue;
 		}
-		/* one card to a slot: the same slot's card under both of its names
-		 * is two cards, and which one is in the machine would be a guess */
-		if (g_cardFile[card][0])
+		if (namedSlot[card][0])
 		{
 			snprintf(err, errsz, "error.two_cards" TEXT_ARG "%d" TEXT_ARG "%s" TEXT_ARG "%s",
-				card + 1, g_cardFile[card], entry);
+				card + 1, namedSlot[card], entry);
 			return false;
 		}
-		snprintf(g_cardFile[card], sizeof(g_cardFile[card]), "%s", entry);
+		snprintf(namedSlot[card], sizeof(namedSlot[card]), "%s", entry);
 	}
-#ifdef CHIMERA_ARCADE
-	/* on a board with its security dongle, slot 1 holds the dongle (a slot of
-	 * its own), so a card under another name goes to slot 2 */
-	const bool dongle = ArcadeBoardFromSettings() != CHIMERA_ARCADE_NONE && wbx_slot_count("dongle") > 0;
-#else
-	const bool dongle = false;
-#endif
+
+	/* Explicitly named cards for a disabled slot are always refused. */
+	for (int card = 0; card < 2; card++)
+	{
+		if (namedSlot[card][0] && !g_cardEnabled[card])
+		{
+			snprintf(err, errsz,
+				"error.card_off" TEXT_ARG "%d" TEXT_ARG "%s" TEXT_ARG "%d" TEXT_ARG "%d",
+				card + 1, namedSlot[card], card + 1, card + 1);
+			return false;
+		}
+	}
+
+	if (isArcade)
+	{
+		for (int c = 0; c < 2; c++)
+			if (namedSlot[c][0])
+				snprintf(g_cardFile[c], sizeof(g_cardFile[c]), "%s", namedSlot[c]);
+		for (int i = 0; i < nothers; i++)
+		{
+			int card = !g_cardFile[0][0] && !dongle ? 0 : !g_cardFile[1][0] ? 1 : -1;
+			if (card < 0)
+			{
+				snprintf(err, errsz,
+					"error.three_cards" TEXT_ARG "%s" TEXT_ARG "%s" TEXT_ARG "%s",
+					g_cardFile[0], g_cardFile[1], others[i]);
+				return false;
+			}
+			snprintf(g_cardFile[card], sizeof(g_cardFile[card]), "%s", others[i]);
+		}
+		for (int card = 0; card < 2; card++)
+		{
+			if (g_cardFile[card][0] && !g_cardEnabled[card])
+			{
+				snprintf(err, errsz,
+					"error.card_off" TEXT_ARG "%d" TEXT_ARG "%s" TEXT_ARG "%d" TEXT_ARG "%d",
+					card + 1, g_cardFile[card], card + 1, card + 1);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/* Unnamed .ps2 cards require at least one enabled console card slot. */
+	if (nothers > 0 && !g_cardEnabled[0] && !g_cardEnabled[1])
+	{
+		snprintf(err, errsz,
+			"error.card_off" TEXT_ARG "1" TEXT_ARG "%s" TEXT_ARG "1" TEXT_ARG "1", others[0]);
+		return false;
+	}
+
+	/* Populate the live swap pool in slot order: explicit slot 1/2 cards first,
+	 * then unnamed .ps2 files. Refuse if more than MAX_MEMCARDS total. */
+	auto addToPool = [&](const char* fname) -> int {
+		if (g_cardPoolCount >= MAX_MEMCARDS)
+			return -1;
+		const int idx = g_cardPoolCount++;
+		snprintf(g_cardPool[idx].name, sizeof(g_cardPool[idx].name), "%s", fname);
+		return idx;
+	};
+
+	for (int c = 0; c < 2; c++)
+	{
+		if (namedSlot[c][0])
+		{
+			const int idx = addToPool(namedSlot[c]);
+			g_cardInitSlotIdx[c] = idx;
+			snprintf(g_cardFile[c], sizeof(g_cardFile[c]), "%s", namedSlot[c]);
+		}
+	}
 	for (int i = 0; i < nothers; i++)
 	{
-		int card = !g_cardFile[0][0] && !dongle ? 0 : !g_cardFile[1][0] ? 1 : -1;
-		if (card < 0)
+		const int idx = addToPool(others[i]);
+		if (idx < 0)
 		{
 			snprintf(err, errsz,
 				"error.three_cards" TEXT_ARG "%s" TEXT_ARG "%s" TEXT_ARG "%s",
-				g_cardFile[0], g_cardFile[1], others[i]);
+				g_cardPool[0].name, g_cardPool[1].name, others[i]);
 			return false;
 		}
-		snprintf(g_cardFile[card], sizeof(g_cardFile[card]), "%s", others[i]);
-	}
-	for (int card = 0; card < 2; card++)
-	{
-		const bool present = wbx_setting_bool(
-			card == 0 ? "memcard1" : "memcard2", card == 0 ? 1 : 0) != 0;
-		if (g_cardFile[card][0] && !present)
+		if (g_cardEnabled[0] && g_cardInitSlotIdx[0] < 0)
 		{
-			snprintf(err, errsz,
-				"error.card_off" TEXT_ARG "%d" TEXT_ARG "%s" TEXT_ARG "%d" TEXT_ARG "%d", card + 1, g_cardFile[card], card + 1, card + 1);
-			return false;
+			g_cardInitSlotIdx[0] = idx;
+			snprintf(g_cardFile[0], sizeof(g_cardFile[0]), "%s", others[i]);
+		}
+		else if (g_cardEnabled[1] && g_cardInitSlotIdx[1] < 0)
+		{
+			g_cardInitSlotIdx[1] = idx;
+			snprintf(g_cardFile[1], sizeof(g_cardFile[1]), "%s", others[i]);
+		}
+	}
+	/* Any enabled console slot that had no card supplied gets a blank card in the pool. */
+	for (int c = 0; c < 2; c++)
+	{
+		if (g_cardEnabled[c] && g_cardInitSlotIdx[c] < 0)
+		{
+			const int idx = addToPool(MEMCARD_NAME[c]);
+			if (idx >= 0)
+				g_cardInitSlotIdx[c] = idx;
 		}
 	}
 	return true;
@@ -1883,6 +2007,8 @@ ECL_EXPORT int Init(void)
 		 * first frame (ChimeraPatchProbe) */
 		if (!wbx_setting_str("patch_probe", g_patchProbe, sizeof(g_patchProbe)))
 			g_patchProbe[0] = '\0';
+		g_memcardProbe = wbx_setting_bool("memcard_probe", 0) != 0;
+		g_memcardProbeFrame = 0;
 		/* ...and which patches PCSX2's patch collection has for one title
 		 * (SERIAL:CRC), as the settings the wizard would be given: the patch
 		 * table compiled into the core, read back through PCSX2's own reader */
@@ -2028,6 +2154,32 @@ ECL_EXPORT int Init(void)
 	}
 
 	VMManager::SetState(VMState::Running);
+	/* Populate the live memory card swap pool from the opened slots and any
+	 * extra cards supplied in savedata. */
+	for (int slot = 0; slot < 2; slot++)
+	{
+		const int idx = g_cardInitSlotIdx[slot];
+		if (g_cardEnabled[slot] && idx >= 0 && idx < g_cardPoolCount)
+		{
+			size_t sz = 0;
+			if (const u8* img = FileMcd_GetImage(static_cast<uint>(slot), &sz); img && sz > 0)
+				g_cardPool[idx].data.assign(img, img + sz);
+			else
+				g_cardPool[idx].data.assign(PS2_BLANK_CARD_SIZE, 0xFF);
+			g_cardInserted[slot] = idx;
+			g_cardSelected[slot] = idx;
+			g_cardEjected[slot] = false;
+		}
+	}
+	for (int i = 0; i < g_cardPoolCount; i++)
+	{
+		if (!g_cardPool[i].data.empty())
+			continue;
+		if (auto loaded = FileSystem::ReadBinaryFile(g_cardPool[i].name); loaded.has_value() && !loaded->empty())
+			g_cardPool[i].data = std::move(loaded.value());
+		else
+			g_cardPool[i].data.assign(PS2_BLANK_CARD_SIZE, 0xFF);
+	}
 	g_loaded = true;
 	return 1;
 }
@@ -2118,6 +2270,14 @@ ECL_EXPORT int IsButtonActive(int index)
 		return g_discCount > 1 ? 1 : 0;
 	if (index == BTN_COUNT + CONSOLE_DISC_SWAP)
 		return g_discCount > 0 ? 1 : 0;
+	if (index == BTN_COUNT + CONSOLE_MC1_SWAP)
+		return g_cardEnabled[0] ? 1 : 0;
+	if (index == BTN_COUNT + CONSOLE_PREV_MC1 || index == BTN_COUNT + CONSOLE_NEXT_MC1)
+		return (g_cardEnabled[0] && g_cardPoolCount > 1) ? 1 : 0;
+	if (index == BTN_COUNT + CONSOLE_MC2_SWAP)
+		return g_cardEnabled[1] ? 1 : 0;
+	if (index == BTN_COUNT + CONSOLE_PREV_MC2 || index == BTN_COUNT + CONSOLE_NEXT_MC2)
+		return (g_cardEnabled[1] && g_cardPoolCount > 1) ? 1 : 0;
 	if (index < 0 || index >= BTN_COUNT) return 0;
 	for (int slot = 0; slot < PS2_SLOTS; slot++)
 	{
@@ -2455,6 +2615,77 @@ static void DiscControls()
 	}
 }
 
+static void SyncMemcardPool()
+{
+	for (int slot = 0; slot < 2; slot++)
+	{
+		const int idx = g_cardInserted[slot];
+		if (idx < 0 || idx >= g_cardPoolCount)
+			continue;
+		size_t sz = 0;
+		if (const u8* img = FileMcd_GetImage(static_cast<uint>(slot), &sz); img && sz > 0)
+			g_cardPool[idx].data.assign(img, img + sz);
+	}
+}
+
+static void MemcardControls()
+{
+	static const int kPrev[2] = { CONSOLE_PREV_MC1, CONSOLE_PREV_MC2 };
+	static const int kNext[2] = { CONSOLE_NEXT_MC1, CONSOLE_NEXT_MC2 };
+	static const int kSwap[2] = { CONSOLE_MC1_SWAP, CONSOLE_MC2_SWAP };
+
+	for (int slot = 0; slot < 2; slot++)
+	{
+		const int wBase = slot * 3;
+		const uint8_t curPrev = g_console[kPrev[slot]];
+		const uint8_t curNext = g_console[kNext[slot]];
+		const uint8_t curSwap = g_console[kSwap[slot]];
+		const bool prev = curPrev && !g_mcWas[wBase + 0];
+		const bool next = curNext && !g_mcWas[wBase + 1];
+		g_mcWas[wBase + 0] = curPrev;
+		g_mcWas[wBase + 1] = curNext;
+		g_mcWas[wBase + 2] = curSwap;
+
+		if (!g_cardEnabled[slot] || g_cardPoolCount <= 0)
+			continue;
+
+		if (g_cardPoolCount > 1)
+		{
+			if (prev)
+				g_cardSelected[slot] = (g_cardSelected[slot] + g_cardPoolCount - 1) % g_cardPoolCount;
+			if (next)
+				g_cardSelected[slot] = (g_cardSelected[slot] + 1) % g_cardPoolCount;
+		}
+
+		const bool eject = curSwap != 0;
+		if (eject == g_cardEjected[slot])
+			continue;
+
+		SyncMemcardPool();
+		g_cardEjected[slot] = eject;
+		if (eject)
+		{
+			FileMcd_ChimeraSetSlot(static_cast<uint>(slot), nullptr, 0, nullptr);
+			g_cardInserted[slot] = -1;
+			continue;
+		}
+
+		const int sel = g_cardSelected[slot];
+		const int other = 1 - slot;
+		if (sel >= 0 && sel < g_cardPoolCount && g_cardInserted[other] != sel)
+		{
+			FileMcd_ChimeraSetSlot(static_cast<uint>(slot),
+				g_cardPool[sel].data.data(), g_cardPool[sel].data.size(), g_cardPool[sel].name);
+			g_cardInserted[slot] = sel;
+		}
+		else
+		{
+			FileMcd_ChimeraSetSlot(static_cast<uint>(slot), nullptr, 0, nullptr);
+			g_cardInserted[slot] = -1;
+		}
+	}
+}
+
 ECL_EXPORT void FrameAdvance(uint64_t packed)
 {
 	/* Two input channels, and a frame is the UNION of them: the first 64
@@ -2477,7 +2708,10 @@ ECL_EXPORT void FrameAdvance(uint64_t packed)
 #ifdef CHIMERA_ARCADE
 	if (!chimera_arcade_present)
 #endif
+	{
 		DiscControls();
+		MemcardControls();
+	}
 	ApplyInput();
 	ChimeraAdvanceClock();
 
@@ -2493,6 +2727,13 @@ ECL_EXPORT void FrameAdvance(uint64_t packed)
 	VMManager::FrameAdvance(1);
 	VMManager::Execute();
 
+	for (int slot = 0; slot < 2; slot++)
+	{
+		const u32 cur = FileMcd_GetActivity(static_cast<uint>(slot));
+		g_cardActivityNow[slot] = (cur != g_cardActivityPrev[slot]) ? 1 : 0;
+		g_cardActivityPrev[slot] = cur;
+	}
+
 	/* A renderer on a card whose readback changes this core's memory reads
 	 * its picture back on every frame, shown or not: see ChimeraGSReadFrame
 	 * (gs-device.cpp). */
@@ -2505,6 +2746,19 @@ ECL_EXPORT void FrameAdvance(uint64_t packed)
 	{
 		ChimeraPatchProbe();
 		g_patchProbe[0] = '\0';
+	}
+	if (g_memcardProbe)
+	{
+		u8 b0[16] = {}, b1[16] = {};
+		const int p0 = FileMcd_IsPresent(0, 0) ? 1 : 0;
+		const int p1 = FileMcd_IsPresent(1, 0) ? 1 : 0;
+		if (p0) FileMcd_Read(0, 0, b0, 0, 16);
+		if (p1) FileMcd_Read(1, 0, b1, 0, 16);
+		fprintf(stderr, "Memcard probe f=%d s1=%d:%02x:%.16s s2=%d:%02x:%.16s\n",
+			g_memcardProbeFrame,
+			p0, mcds[0][0].term, p0 ? reinterpret_cast<const char*>(b0) : "ABSENT",
+			p1, mcds[1][0].term, p1 ? reinterpret_cast<const char*>(b1) : "ABSENT");
+		g_memcardProbeFrame++;
 	}
 
 	g_nsamples = ChimeraAudioPull(g_soundOut, MAX_SAMPLES);
@@ -2683,13 +2937,39 @@ static int CollectSaveData(SaveData* out, int max)
 {
 	int count = 0;
 
-	for (int slot = 0; slot < PS2_SLOTS && count < max; slot++)
+#ifdef CHIMERA_ARCADE
+	const bool isArcade = chimera_arcade_present != 0;
+#else
+	const bool isArcade = false;
+#endif
+	if (!isArcade && g_cardPoolCount > 0)
 	{
-		size_t size = 0;
-		const u8* image = FileMcd_GetImage(static_cast<uint>(slot), &size);
-		if (!image)
-			continue;
-		out[count++] = {CardExportName(slot), image, static_cast<int64_t>(size)};
+		SyncMemcardPool();
+		for (int i = 0; i < g_cardPoolCount && count < max; i++)
+		{
+			if (!g_cardPool[i].data.empty())
+				out[count++] = {g_cardPool[i].name, g_cardPool[i].data.data(),
+					static_cast<int64_t>(g_cardPool[i].data.size())};
+		}
+		for (int slot = 2; slot < PS2_SLOTS && count < max; slot++)
+		{
+			size_t size = 0;
+			const u8* image = FileMcd_GetImage(static_cast<uint>(slot), &size);
+			if (!image)
+				continue;
+			out[count++] = {CardExportName(slot), image, static_cast<int64_t>(size)};
+		}
+	}
+	else
+	{
+		for (int slot = 0; slot < PS2_SLOTS && count < max; slot++)
+		{
+			size_t size = 0;
+			const u8* image = FileMcd_GetImage(static_cast<uint>(slot), &size);
+			if (!image)
+				continue;
+			out[count++] = {CardExportName(slot), image, static_cast<int64_t>(size)};
+		}
 	}
 
 	if (count < max)
@@ -2715,7 +2995,113 @@ static int CollectSaveData(SaveData* out, int max)
 	return count;
 }
 
-#define MAX_SAVEDATA (PS2_SLOTS + 2)
+#define MAX_SAVEDATA (MAX_MEMCARDS + PS2_SLOTS + 2)
+
+/* ---------------------------------------------------------------------------
+ * Drive status (disc tray + enabled console memory card slots).
+ */
+static int DriveKind(int32_t i)
+{
+	if (!g_loaded || i < 0)
+		return -1;
+#ifdef CHIMERA_ARCADE
+	if (chimera_arcade_present)
+		return -1;
+#endif
+	int k = 0;
+	if (g_discCount > 0)
+	{
+		if (i == k) return 0;
+		k++;
+	}
+	if (g_cardEnabled[0])
+	{
+		if (i == k) return 1;
+		k++;
+	}
+	if (g_cardEnabled[1])
+	{
+		if (i == k) return 2;
+		k++;
+	}
+	return -1;
+}
+
+ECL_EXPORT int32_t GetDriveCount(void)
+{
+	if (!g_loaded)
+		return 0;
+#ifdef CHIMERA_ARCADE
+	if (chimera_arcade_present)
+		return 0;
+#endif
+	return (g_discCount > 0 ? 1 : 0) + (g_cardEnabled[0] ? 1 : 0) + (g_cardEnabled[1] ? 1 : 0);
+}
+
+ECL_EXPORT const char* GetDriveName(int32_t i)
+{
+	switch (DriveKind(i))
+	{
+		case 0: return "DVD";
+		case 1: return "Memory Card 1";
+		case 2: return "Memory Card 2";
+		default: return nullptr;
+	}
+}
+
+ECL_EXPORT int32_t GetDriveLight(int32_t i)
+{
+	switch (DriveKind(i))
+	{
+		case 1: return g_cardActivityNow[0];
+		case 2: return g_cardActivityNow[1];
+		default: return 0;
+	}
+}
+
+ECL_EXPORT int32_t GetDriveMediaCount(int32_t i)
+{
+	switch (DriveKind(i))
+	{
+		case 0: return g_discCount;
+		case 1:
+		case 2: return g_cardPoolCount;
+		default: return 0;
+	}
+}
+
+ECL_EXPORT const char* GetDriveMediaName(int32_t i, int32_t m)
+{
+	switch (DriveKind(i))
+	{
+		case 0: return (m >= 0 && m < g_discCount) ? g_discs[m] : nullptr;
+		case 1:
+		case 2: return (m >= 0 && m < g_cardPoolCount) ? g_cardPool[m].name : nullptr;
+		default: return nullptr;
+	}
+}
+
+ECL_EXPORT int32_t GetDriveMediaSelected(int32_t i)
+{
+	switch (DriveKind(i))
+	{
+		case 0: return g_discSelected;
+		case 1: return g_cardSelected[0];
+		case 2: return g_cardSelected[1];
+		default: return -1;
+	}
+}
+
+ECL_EXPORT int32_t GetDriveMediaInserted(int32_t i)
+{
+	switch (DriveKind(i))
+	{
+		case 0: return g_trayOpen ? -1 : g_discWasInserted;
+		case 1: return g_cardInserted[0];
+		case 2: return g_cardInserted[1];
+		default: return -1;
+	}
+}
 
 static int SaveDataAt(int32_t i, SaveData* item)
 {

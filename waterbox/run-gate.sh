@@ -537,6 +537,7 @@ if [ -z "$bios" ]; then
 	report "input:lag" SKIP "would prove lag frames are counted"
 	report "savedata:exports" SKIP "would prove the cards and NVRAM leave through the channel"
 	report "savedata:roundtrip" SKIP "would prove what is mounted comes back"
+	report "savedata:swap" SKIP "would prove live memory card eject, reinsert and multi-card swap"
 	report "savedata:multitap" SKIP "would prove a multitap reaches six more card slots"
 	report "gun:bus" SKIP "would prove a GunCon 2 hangs off USB and empties its controller socket"
 	report "gun:controls" SKIP "would prove the gun's twelve declared controls reach the emulated gun"
@@ -1049,21 +1050,72 @@ two_named() { # <slots json>: the cards a run with both slots on exports
 }
 pair="$(two_named '{"savedata":["THPS.ps2","Other.ps2"]}')"
 after_named="$(two_named '{"savedata":["Other.ps2","memcard1.ps2"]}')"
-third="$(anyname_load '{"savedata":["THPS.ps2","Other.ps2","memcard1.ps2"]}' '{"memcard2":true}')"
-off="$(anyname_load '{"savedata":["THPS.ps2","Other.ps2"]}')"
+three_pool="$(two_named '{"savedata":["THPS.ps2","Other.ps2","memcard1.ps2"]}')"
+cp "$mounted/memcard1.ps2" "$anyname/memcard2.ps2"
+for k in 3 4 5 6 7 8 9; do cp "$mounted/memcard1.ps2" "$anyname/extra${k}.ps2"; done
+ninth="$(anyname_load '{"savedata":["THPS.ps2","Other.ps2","extra3.ps2","extra4.ps2","extra5.ps2","extra6.ps2","extra7.ps2","extra8.ps2","extra9.ps2"]}' '{"memcard2":true}')"
+off="$(anyname_load '{"savedata":["memcard2.ps2"]}')"
 notcard="$(anyname_load '{"savedata":["notes.txt"]}')"
 if [ "$as_thps" != "$with_card" ] || [ "$box_thps" != "$with_card" ]; then
 	report "savedata:any-name" FAIL "a card called THPS.ps2 is not the machine memcard1.ps2 makes (native == sandbox: $([ "$as_thps" = "$box_thps" ] && echo yes || echo no))"
 elif ! cmp -s "$anyname/THPS.ps2" "$sda/THPS.ps2" || [ -e "$sda/memcard1.ps2" ]; then
 	report "savedata:any-name" FAIL "THPS.ps2 did not come back under its name: $(ls "$sda" | tr '\n' ' ')"
-elif [ "$pair" != "Other.ps2 THPS.ps2" ] || [ "$after_named" != "Other.ps2 memcard1.ps2" ]; then
-	report "savedata:any-name" FAIL "two cards came back as [$pair], and beside memcard1.ps2 as [$after_named]"
+elif [ "$pair" != "Other.ps2 THPS.ps2" ] || [ "$after_named" != "Other.ps2 memcard1.ps2" ] || [ "$three_pool" != "Other.ps2 THPS.ps2 memcard1.ps2" ]; then
+	report "savedata:any-name" FAIL "pool exports: pair=[$pair], after_named=[$after_named], three=[$three_pool]"
 else
-	case "$third|$off|$notcard" in
+	case "$ninth|$off|$notcard" in
 		*"error.three_cards"*"|"*"error.card_off"*"2"*"|"*"error.save_name"?"notes.txt"*)
-			report "savedata:any-name" PASS "THPS.ps2 is slot 1's card, native == sandbox, and leaves as THPS.ps2; two such cards fill both slots; a third, a card for a switched-off slot and notes.txt are refused" ;;
-		*) report "savedata:any-name" FAIL "refusals: [$third] [$off] [$notcard]" ;;
+			report "savedata:any-name" PASS "THPS.ps2 is slot 1's card, native == sandbox, and leaves as THPS.ps2; up to 8 cards join the swap pool; a 9th, a card for a switched-off slot and notes.txt are refused" ;;
+		*) report "savedata:any-name" FAIL "refusals: [$ninth] [$off] [$notcard]" ;;
 	esac
+fi
+
+# ---- live memory card eject, reinsert and multi-card swap (chimera#886) ----
+# Wires: 191 Prev MC1, 192 Next MC1, 193 MC1 Swap, 194 Prev MC2, 195 Next MC2, 196 MC2 Swap.
+mcswap="$work/mcswap"
+mkdir -p "$mcswap" "$mcswap/exp"
+cp "$bios" "$mcswap/bios.bin"
+python3 - "$mcswap/cardA.ps2" "$mcswap/cardB.ps2" "$mcswap/cardC.ps2" <<'PYMC3'
+import sys
+size = 8 * 1024 * 528 * 2
+for path, tag in [(sys.argv[1], b"CARD_A_HEADER_01"), (sys.argv[2], b"CARD_B_HEADER_02"), (sys.argv[3], b"CARD_C_HEADER_03")]:
+    d = bytearray(b"\xff" * size)
+    d[0:16] = tag
+    open(path, "wb").write(d)
+PYMC3
+printf '{"savedata":["cardA.ps2","cardB.ps2","cardC.ps2"]}' > "$mcswap/slots"
+printf '{"memcard1":true,"memcard2":true,"memcard_probe":true}' > "$mcswap/settings"
+# Frame 0..2: MC1 unplugged (193 held); Frame 3: MC1 released (reinserts cardA with term=0x66);
+# Frame 4..5: MC1 unplugged + Prev MC1 (191) -> selects cardC; Frame 6: MC1 released -> inserts cardC;
+# Frame 7..8: MC2 unplugged (196) + Next MC2 (195) -> selects cardC (held by slot 1); Frame 9: MC2 released -> collision guard keeps slot 2 absent;
+# Frame 10: MC2 unplugged + Next MC2 (195) -> selects cardA; Frame 11: MC2 released -> inserts cardA.
+mc_args="--frames 12 --press 0:3:193 --press 4:2:193 --press 4:1:191 --press 7:2:196 --press 7:1:195 --press 10:1:196 --press 10:1:195"
+# shellcheck disable=SC2086
+"$nat/run-native" "$mcswap" $mc_args --savedata-out "$mcswap/exp" > "$mcswap/n.out" 2> "$mcswap/n.err"
+# shellcheck disable=SC2086
+"$nat/run-wbx" "$gst/core.wbx" "$mcswap" $mc_args > "$mcswap/w.out" 2> "$mcswap/w.err"
+# shellcheck disable=SC2086
+"$nat/run-wbx" "$gst/core.wbx" "$mcswap" $mc_args --rerecord > "$mcswap/rr.out" 2> "$mcswap/rr.err"
+grep '^Memcard probe ' "$mcswap/n.err" > "$mcswap/p.n"
+grep '^Memcard probe ' "$mcswap/w.err" > "$mcswap/p.w"
+grep '^Memcard probe ' "$mcswap/rr.err" > "$mcswap/p.rr"
+mc_why=""
+cmp -s <(digests < "$mcswap/n.out") <(digests < "$mcswap/w.out") || mc_why="$mc_why native!=sandbox digests;"
+cmp -s <(digests < "$mcswap/w.out") <(digests < "$mcswap/rr.out") || mc_why="$mc_why rerecord digests differed;"
+cmp -s "$mcswap/p.n" "$mcswap/p.w" || mc_why="$mc_why native!=sandbox probe;"
+cmp -s "$mcswap/p.w" "$mcswap/p.rr" || mc_why="$mc_why rerecord probe differed;"
+grep -q '^Memcard probe f=0 s1=0:66:ABSENT s2=1:..:CARD_B_HEADER_02' "$mcswap/p.n" || mc_why="$mc_why f=0 unplug failed;"
+grep -q '^Memcard probe f=3 s1=1:66:CARD_A_HEADER_01 s2=1:..:CARD_B_HEADER_02' "$mcswap/p.n" || mc_why="$mc_why f=3 reinsert failed;"
+grep -q '^Memcard probe f=6 s1=1:66:CARD_C_HEADER_03 s2=1:..:CARD_B_HEADER_02' "$mcswap/p.n" || mc_why="$mc_why f=6 swap-to-C failed;"
+grep -q '^Memcard probe f=9 s1=1:66:CARD_C_HEADER_03 s2=0:66:ABSENT' "$mcswap/p.n" || mc_why="$mc_why f=9 collision guard failed;"
+grep -q '^Memcard probe f=11 s1=1:66:CARD_C_HEADER_03 s2=1:66:CARD_A_HEADER_01' "$mcswap/p.n" || mc_why="$mc_why f=11 slot2 swap-to-A failed;"
+if ! cmp -s "$mcswap/cardA.ps2" "$mcswap/exp/cardA.ps2" || ! cmp -s "$mcswap/cardB.ps2" "$mcswap/exp/cardB.ps2" || ! cmp -s "$mcswap/cardC.ps2" "$mcswap/exp/cardC.ps2"; then
+	mc_why="$mc_why 3-card export mismatch;"
+fi
+if [ -z "$mc_why" ]; then
+	report "savedata:swap" PASS "frame-0 unplug, reinsert, multi-card swap, collision guard, rerecord and 3-card export: native == sandbox"
+else
+	report "savedata:swap" FAIL "${mc_why# } ($(tr '\n' ';' < "$mcswap/p.n" | cut -c1-160))"
 fi
 
 # ---- eight cards behind two multitaps --------------------------------------
@@ -1549,19 +1601,23 @@ else
 		[ "$got" = "$2" ] || wrong="$wrong; $3 gave [${got:-nothing}] want [$2]"
 	}
 	check '{}' \
-		'||    0,    0,    0,    0,.................|' "a DualShock 2: two sticks, seventeen buttons"
+		'|.|    0,    0,    0,    0,.................|' "a DualShock 2: two sticks, seventeen buttons, slot 1 eject"
 	check '{"port1":"guitar"}' \
-		'||    0,    0,.........|' "a guitar: a whammy, a tilt, a strum bar and five frets"
+		'|.|    0,    0,.........|' "a guitar: a whammy, a tilt, a strum bar and five frets, slot 1 eject"
 	check '{"port1":"jogcon"}' \
-		'||    0,..............|' "a Jogcon: a dial where the sticks were"
+		'|.|    0,..............|' "a Jogcon: a dial where the sticks were, slot 1 eject"
 	check '{"port1":"negcon"}' \
-		'||    0,...........|' "a Negcon: a twist, and one shoulder each side"
+		'|.|    0,...........|' "a Negcon: a twist, and one shoulder each side, slot 1 eject"
 	check '{"port1":"popn"}' \
-		'||...........|' "a Pop'n controller: nine buttons and no analog"
+		'|.|...........|' "a Pop'n controller: nine buttons and no analog, slot 1 eject"
 	check '{"port1":"guncon2"}' \
-		'||    0,    0,............|' "a GunCon 2: where it is pointing, and twelve buttons"
+		'|.|    0,    0,............|' "a GunCon 2: where it is pointing, and twelve buttons, slot 1 eject"
 	check '{"port1":"none"}' \
+		'|.|' "no pad plugged in, slot 1 eject only"
+	check '{"port1":"none","memcard1":false}' \
 		'||' "nothing plugged in anywhere"
+	check '{"port1":"none","memcard1":true,"memcard2":true}' \
+		'|......|' "both memory card slots enabled (two cards in pool: eject and prev/next per slot)"
 	if [ -z "$wrong" ]; then
 		report "ports:columns" PASS "a movie carries the controls the machine has, and no others"
 	else

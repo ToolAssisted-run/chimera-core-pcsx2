@@ -45,8 +45,8 @@
 #define GATE_SLOTS 8
 #define GATE_BTN_COUNT (GATE_PORT_BTNS * GATE_PORTS + GATE_DS2_BTNS * (GATE_SLOTS - GATE_PORTS))
 /* after the slots, the console's own: 0 Previous Disc, 1 Next Disc, 2 Disc
- * Swap - wire GATE_BTN_COUNT and the two after it */
-#define GATE_CONSOLE_BTNS 3
+ * Swap, 3..5 MC1 Prev/Next/Swap, 6..8 MC2 Prev/Next/Swap - wires 188..196 */
+#define GATE_CONSOLE_BTNS 9
 #define GATE_WIRE_COUNT (GATE_BTN_COUNT + GATE_CONSOLE_BTNS)
 #define GATE_SLOT_BASE(slot) \
 	((slot) < GATE_PORTS ? (slot) * GATE_PORT_BTNS \
